@@ -9,29 +9,33 @@ import (
 )
 
 type Config struct {
-	NodeID            string
-	ServerKey         string
-	KafkaBrokers      []string
-	XrayAPIAddr       string
-	ApplyMode         string
-	StatePath         string
-	HeartbeatInterval time.Duration
-	TrafficInterval   time.Duration
-	ApplyTimeout      time.Duration
-	AgentVersion      string
+	NodeID                   string
+	ServerKey                string
+	KafkaBrokers             []string
+	XrayAPIAddr              string
+	ApplyMode                string
+	StatePath                string
+	HeartbeatInterval        time.Duration
+	TrafficInterval          time.Duration
+	WatchdogInterval         time.Duration
+	DisabledProfileRetention time.Duration
+	ApplyTimeout             time.Duration
+	AgentVersion             string
 }
 
 func LoadConfigFromEnv() (Config, error) {
 	cfg := Config{
-		NodeID:            strings.TrimSpace(os.Getenv("NODE_ID")),
-		ServerKey:         strings.TrimSpace(os.Getenv("SERVER_KEY")),
-		XrayAPIAddr:       strings.TrimSpace(os.Getenv("XRAY_API_ADDR")),
-		ApplyMode:         strings.ToLower(strings.TrimSpace(os.Getenv("XRAY_APPLY_MODE"))),
-		StatePath:         strings.TrimSpace(os.Getenv("NODE_AGENT_STATE_PATH")),
-		HeartbeatInterval: parseDurationEnv("NODE_AGENT_HEARTBEAT_INTERVAL", 30*time.Second),
-		TrafficInterval:   parseDurationEnv("NODE_AGENT_TRAFFIC_INTERVAL", 60*time.Second),
-		ApplyTimeout:      parseDurationEnv("NODE_AGENT_APPLY_TIMEOUT", 10*time.Second),
-		AgentVersion:      "vpn-node-agent/1.0.0",
+		NodeID:                   strings.TrimSpace(os.Getenv("NODE_ID")),
+		ServerKey:                strings.TrimSpace(os.Getenv("SERVER_KEY")),
+		XrayAPIAddr:              strings.TrimSpace(os.Getenv("XRAY_API_ADDR")),
+		ApplyMode:                strings.ToLower(strings.TrimSpace(os.Getenv("XRAY_APPLY_MODE"))),
+		StatePath:                strings.TrimSpace(os.Getenv("NODE_AGENT_STATE_PATH")),
+		HeartbeatInterval:        parseDurationEnv("NODE_AGENT_HEARTBEAT_INTERVAL", 30*time.Second),
+		TrafficInterval:          parseDurationEnv("NODE_AGENT_TRAFFIC_INTERVAL", 60*time.Second),
+		WatchdogInterval:         parseDurationEnv("NODE_AGENT_WATCHDOG_INTERVAL", 10*time.Second),
+		DisabledProfileRetention: parseDurationEnv("NODE_AGENT_DISABLED_PROFILE_RETENTION", 24*time.Hour),
+		ApplyTimeout:             parseDurationEnv("NODE_AGENT_APPLY_TIMEOUT", 10*time.Second),
+		AgentVersion:             "vpn-node-agent/1.1.0",
 	}
 	if cfg.ApplyMode == "" {
 		cfg.ApplyMode = "api"

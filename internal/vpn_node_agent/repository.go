@@ -81,20 +81,43 @@ func (r *StateRepository) Save(state *AgentState) error {
 	}
 	state.Version = currentStateVersion
 	state.UpdatedAt = time.Now().UTC()
-	if err := os.MkdirAll(filepath.Dir(r.path), 0o750); err != nil {
+	dir := filepath.Dir(r.path)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return fmt.Errorf("mkdir state dir: %w", err)
 	}
-	data, err := json.MarshalIndent(state, "", "  ")
+	data, err := json.Marshal(state)
 	if err != nil {
 		return fmt.Errorf("encode state: %w", err)
 	}
-	tmp := r.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	tmpFile, err := os.CreateTemp(dir, ".state-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create tmp state: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	defer func() {
+		if tmpPath != "" {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("chmod tmp state: %w", err)
+	}
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
 		return fmt.Errorf("write tmp state: %w", err)
 	}
-	if err := os.Rename(tmp, r.path); err != nil {
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("sync tmp state: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("close tmp state: %w", err)
+	}
+	if err := os.Rename(tmpPath, r.path); err != nil {
 		return fmt.Errorf("rename state: %w", err)
 	}
+	tmpPath = ""
 	return nil
 }
 

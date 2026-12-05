@@ -38,6 +38,13 @@ type XrayController interface {
 	Close() error
 }
 
+// inboundUsersWatcher — опциональный интерфейс для контроля фактического
+// числа пользователей в памяти Xray (встроенный watchdog без внешних гонок).
+type inboundUsersWatcher interface {
+	InboundUsersCount(ctx context.Context, inboundTag string) (int64, error)
+	InboundHasUser(ctx context.Context, inboundTag, email string) (bool, error)
+}
+
 type DryRunXrayController struct{}
 
 func NewDryRunXrayController() *DryRunXrayController { return &DryRunXrayController{} }
@@ -219,6 +226,36 @@ func (c *APIXrayController) queryStat(ctx context.Context, name string) (int64, 
 		return 0, nil
 	}
 	return resp.Stat.Value, nil
+}
+
+func (c *APIXrayController) InboundUsersCount(ctx context.Context, inboundTag string) (int64, error) {
+	if c.client == nil {
+		return 0, fmt.Errorf("handler client not initialized")
+	}
+	resp, err := c.client.GetInboundUsersCount(ctx, &proxyman.GetInboundUserRequest{Tag: inboundTag})
+	if err != nil {
+		return 0, wrapXrayErr(fmt.Errorf("xray inbound user count tag=%s: %w", inboundTag, err))
+	}
+	if resp == nil {
+		return 0, nil
+	}
+	return resp.GetCount(), nil
+}
+
+func (c *APIXrayController) InboundHasUser(ctx context.Context, inboundTag, email string) (bool, error) {
+	if c.client == nil {
+		return false, fmt.Errorf("handler client not initialized")
+	}
+	resp, err := c.client.GetInboundUsers(ctx, &proxyman.GetInboundUserRequest{Tag: inboundTag, Email: email})
+	if err != nil {
+		return false, wrapXrayErr(fmt.Errorf("xray inbound has user tag=%s email=%s: %w", inboundTag, email, err))
+	}
+	for _, u := range resp.GetUsers() {
+		if u != nil && (u.GetEmail() == email || u.GetEmail() == "") {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (c *APIXrayController) Close() error {

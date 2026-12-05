@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"sort"
 	"sync"
 	"time"
 
@@ -49,8 +50,15 @@ func (a *Agent) Run(ctx context.Context) error {
 	if err := a.reconcileState(ctx); err != nil {
 		slog.Warn("vpn-node-agent reconcile state error (continuing anyway)", "err", err)
 	}
+	a.cleanupSeenCommands()
+	a.pruneDisabledProfiles()
+	a.forgetTrafficCounters()
 
-	heartbeatTicker := time.NewTicker(a.cfg.HeartbeatInterval)
+	heartbeatInterval := a.cfg.HeartbeatInterval
+	if heartbeatInterval <= 0 {
+		heartbeatInterval = 30 * time.Second
+	}
+	heartbeatTicker := time.NewTicker(heartbeatInterval)
 	defer heartbeatTicker.Stop()
 
 	cleanupTicker := time.NewTicker(5 * time.Minute)
@@ -62,6 +70,13 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 	trafficTicker := time.NewTicker(trafficInterval)
 	defer trafficTicker.Stop()
+
+	watchdogInterval := a.cfg.WatchdogInterval
+	if watchdogInterval <= 0 {
+		watchdogInterval = 10 * time.Second
+	}
+	watchdogTicker := time.NewTicker(watchdogInterval)
+	defer watchdogTicker.Stop()
 
 	if a.pending != nil {
 		go a.pending.RunPublisher(ctx)
@@ -106,7 +121,10 @@ func (a *Agent) Run(ctx context.Context) error {
 			}
 		case <-cleanupTicker.C:
 			a.cleanupSeenCommands()
+			a.pruneDisabledProfiles()
 			a.forgetTrafficCounters()
+		case <-watchdogTicker.C:
+			a.checkInboundWatchdog(ctx)
 		case <-trafficTicker.C:
 			if err := a.publishTrafficStats(ctx); err != nil {
 				slog.Warn("vpn-node-agent traffic stats enqueue failed", "err", err)
@@ -199,7 +217,7 @@ func (a *Agent) accumulateTraffic(email string, uplink, downlink int64) (int64, 
 }
 
 // forgetTrafficCounters убирает счётчики, для которых на узле больше нет ни
-// одного профиля: карта не должна расти бесконечно.
+// одного включённого профиля: карта не должна расти бесконечно.
 func (a *Agent) forgetTrafficCounters() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -208,7 +226,9 @@ func (a *Agent) forgetTrafficCounters() {
 	}
 	alive := make(map[string]struct{}, len(a.state.Profiles))
 	for _, p := range a.state.Profiles {
-		alive[p.Email] = struct{}{}
+		if p.Enabled && p.Email != "" {
+			alive[p.Email] = struct{}{}
+		}
 	}
 	changed := false
 	for email := range a.state.Traffic {
@@ -220,6 +240,130 @@ func (a *Agent) forgetTrafficCounters() {
 	if changed {
 		_ = a.repo.Save(a.state)
 	}
+}
+
+// pruneDisabledProfiles удаляет давно отключённые профили старше TTL
+// (по умолчанию 24h), чтобы state.json не разрастался до мегабайтов.
+func (a *Agent) pruneDisabledProfiles() {
+	retention := a.cfg.DisabledProfileRetention
+	if retention <= 0 {
+		retention = 24 * time.Hour
+	}
+	cutoff := time.Now().UTC().Add(-retention)
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.state.Profiles) == 0 {
+		return
+	}
+	pruned := 0
+	for key, p := range a.state.Profiles {
+		if p.Enabled {
+			continue
+		}
+		ts := p.UpdatedAt
+		if ts.IsZero() && p.AccessUntil != nil {
+			ts = *p.AccessUntil
+		}
+		if ts.IsZero() || !ts.Before(cutoff) {
+			continue
+		}
+		delete(a.state.Profiles, key)
+		pruned++
+	}
+	if pruned > 0 {
+		slog.Info("vpn-node-agent pruned stale disabled profiles", "count", pruned)
+		if err := a.repo.Save(a.state); err != nil {
+			slog.Warn("vpn-node-agent save after prune failed", "err", err)
+		}
+	}
+}
+
+// checkInboundWatchdog проверяет, что все активные профили из state.json
+// реально присутствуют в памяти запущенного Xray. При рассинхроне (например,
+// после внешнего рестарта xray.service) немедленно запускает reconcileState.
+func (a *Agent) checkInboundWatchdog(ctx context.Context) bool {
+	watcher, ok := a.xray.(inboundUsersWatcher)
+	if !ok {
+		return false
+	}
+
+	now := time.Now().UTC()
+	expectedCount := make(map[string]int)
+	sampleEmail := make(map[string]string)
+
+	a.mu.Lock()
+	for _, p := range a.state.Profiles {
+		if !p.Enabled || p.InboundTag == "" || p.Email == "" {
+			continue
+		}
+		if p.AccessUntil != nil && !p.AccessUntil.After(now) {
+			continue
+		}
+		expectedCount[p.InboundTag]++
+		if prev, exists := sampleEmail[p.InboundTag]; !exists || p.Email < prev {
+			sampleEmail[p.InboundTag] = p.Email
+		}
+	}
+	a.mu.Unlock()
+
+	if len(expectedCount) == 0 {
+		return false
+	}
+
+	tags := make([]string, 0, len(expectedCount))
+	for tag := range expectedCount {
+		tags = append(tags, tag)
+	}
+	sort.Strings(tags)
+
+	needReconcile := false
+	for _, tag := range tags {
+		want := expectedCount[tag]
+		qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		count, err := watcher.InboundUsersCount(qctx, tag)
+		cancel()
+		if err != nil {
+			if errors.Is(err, ErrXrayUnavailable) {
+				return false
+			}
+			if isMissingInboundError(err) {
+				continue
+			}
+			slog.Debug("vpn-node-agent watchdog count failed", "inbound", tag, "err", err)
+			continue
+		}
+		if count < int64(want) {
+			slog.Warn("vpn-node-agent watchdog detected user loss in xray, rehydrating",
+				"inbound", tag, "xray_count", count, "expected_min", want)
+			needReconcile = true
+			break
+		}
+		email := sampleEmail[tag]
+		hctx, hcancel := context.WithTimeout(ctx, 5*time.Second)
+		has, err := watcher.InboundHasUser(hctx, tag, email)
+		hcancel()
+		if err != nil {
+			if errors.Is(err, ErrXrayUnavailable) {
+				return false
+			}
+			continue
+		}
+		if !has {
+			slog.Warn("vpn-node-agent watchdog sample user missing in xray, rehydrating",
+				"inbound", tag, "email", email)
+			needReconcile = true
+			break
+		}
+	}
+
+	if !needReconcile {
+		return false
+	}
+	if err := a.reconcileState(ctx); err != nil {
+		slog.Warn("vpn-node-agent watchdog reconcile failed", "err", err)
+	}
+	return true
 }
 
 func (a *Agent) cleanupSeenCommands() {
