@@ -45,9 +45,24 @@ type inboundUsersWatcher interface {
 	InboundHasUser(ctx context.Context, inboundTag, email string) (bool, error)
 }
 
-type DryRunXrayController struct{}
+// uptimeReporter — опциональный интерфейс: сколько работает Xray. Его счётчики
+// начинаются с нуля при каждом запуске, и центр должен об этом знать.
+type uptimeReporter interface {
+	Uptime(ctx context.Context) (time.Duration, error)
+}
 
-func NewDryRunXrayController() *DryRunXrayController { return &DryRunXrayController{} }
+type DryRunXrayController struct {
+	startedAt time.Time
+}
+
+func NewDryRunXrayController() *DryRunXrayController {
+	return &DryRunXrayController{startedAt: time.Now()}
+}
+
+func (d *DryRunXrayController) Uptime(context.Context) (time.Duration, error) {
+	return time.Since(d.startedAt), nil
+}
+
 func (d *DryRunXrayController) EnsureVLESSUser(_ context.Context, inboundTag, email, vlessUUID, flow string, level uint32) error {
 	slog.Info("dry-run ensure user", "inbound", inboundTag, "email", email, "uuid", vlessUUID, "flow", flow, "level", level)
 	return nil
@@ -226,6 +241,18 @@ func (c *APIXrayController) queryStat(ctx context.Context, name string) (int64, 
 		return 0, nil
 	}
 	return resp.Stat.Value, nil
+}
+
+// Uptime возвращает время работы Xray (Stats API, GetSysStats).
+func (c *APIXrayController) Uptime(ctx context.Context) (time.Duration, error) {
+	if c.stats == nil {
+		return 0, fmt.Errorf("stats client not initialized")
+	}
+	resp, err := c.stats.GetSysStats(ctx, &statscmd.SysStatsRequest{})
+	if err != nil {
+		return 0, wrapXrayErr(fmt.Errorf("xray get sys stats: %w", err))
+	}
+	return time.Duration(resp.GetUptime()) * time.Second, nil
 }
 
 func (c *APIXrayController) InboundUsersCount(ctx context.Context, inboundTag string) (int64, error) {

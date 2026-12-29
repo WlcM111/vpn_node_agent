@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -221,16 +223,24 @@ func (a *Agent) accumulateTraffic(email string, uplink, downlink int64) (int64, 
 func (a *Agent) forgetTrafficCounters() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if len(a.state.Traffic) == 0 {
+	if len(a.state.Traffic) == 0 && len(a.state.HysteriaConnects) == 0 {
 		return
 	}
 	alive := make(map[string]struct{}, len(a.state.Profiles))
+	users := make(map[int64]struct{}, len(a.state.Profiles))
 	for _, p := range a.state.Profiles {
 		if p.Enabled && p.Email != "" {
 			alive[p.Email] = struct{}{}
+			users[p.TelegramID] = struct{}{}
 		}
 	}
 	changed := false
+	for id := range a.state.HysteriaConnects {
+		if _, ok := users[id]; !ok {
+			delete(a.state.HysteriaConnects, id)
+			changed = true
+		}
+	}
 	for email := range a.state.Traffic {
 		if _, ok := alive[email]; !ok {
 			delete(a.state.Traffic, email)
@@ -701,7 +711,14 @@ func (a *Agent) publishHeartbeat(ctx context.Context) error {
 // Если один и тот же email встретился в двух инбаундах (Reality- и
 // XHTTP-профиль делят учётку), inbound_tag не отправляем: неоднозначный трафик
 // центр обязан оставить неклассифицированным, а не записать в CDN-квоту.
+//
+// По этим же отчётам центр решает, что человек ни разу не подключился, поэтому
+// неполные данные не отправляются: если не прочитан хотя бы один счётчик
+// пользователя, он пропускает отчёт целиком и дождётся следующего.
 func (a *Agent) publishTrafficStats(ctx context.Context) error {
+	// Отчёт описывает момент до чтения счётчиков, а не после.
+	takenAt := time.Now().UTC()
+
 	// снимок нужных учёток под локом, запросы к Xray — вне лока
 	a.mu.Lock()
 	type ue struct {
@@ -729,6 +746,7 @@ func (a *Agent) publishTrafficStats(ctx context.Context) error {
 	for _, email := range order {
 		targets = append(targets, *byEmail[email])
 	}
+	connects := maps.Clone(a.state.HysteriaConnects)
 	a.mu.Unlock()
 
 	if len(targets) == 0 {
@@ -736,6 +754,7 @@ func (a *Agent) publishTrafficStats(ctx context.Context) error {
 	}
 
 	items := make([]kafkacontracts.VPNNodeTrafficItem, 0, len(targets))
+	incomplete := map[int64]bool{}
 	for _, t := range targets {
 		qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		tr, err := a.xray.QueryUserTraffic(qctx, t.email)
@@ -746,19 +765,24 @@ func (a *Agent) publishTrafficStats(ctx context.Context) error {
 				return err
 			}
 			slog.Warn("vpn-node-agent query traffic failed", "email", t.email, "err", err)
+			incomplete[t.telegramID] = true
 			continue
 		}
 		// В центр уходит НЕ сырое показание Xray, а накопленное узлом значение:
 		// оно переживает рестарт Xray и потому монотонно. Нулевой трафик тоже
 		// шлём — оркестратор увидит, что пользователь активен.
 		totalUp, totalDown := a.accumulateTraffic(t.email, tr.Uplink, tr.Downlink)
-		items = append(items, kafkacontracts.VPNNodeTrafficItem{
+		item := kafkacontracts.VPNNodeTrafficItem{
 			TelegramID: t.telegramID,
 			Email:      t.email,
 			Uplink:     totalUp,
 			Downlink:   totalDown,
 			InboundTag: t.inboundTag,
-		})
+		}
+		if at, ok := connects[t.telegramID]; ok {
+			item.LastConnectAt = &at
+		}
+		items = append(items, item)
 	}
 
 	// Счётчики изменились — фиксируем их на диске, иначе рестарт агента
@@ -777,6 +801,7 @@ func (a *Agent) publishTrafficStats(ctx context.Context) error {
 		a.load.observeUsers(totals)
 	}
 
+	items = slices.DeleteFunc(items, func(it kafkacontracts.VPNNodeTrafficItem) bool { return incomplete[it.TelegramID] })
 	if len(items) == 0 {
 		return nil
 	}
@@ -786,9 +811,31 @@ func (a *Agent) publishTrafficStats(ctx context.Context) error {
 		NodeID:    a.cfg.NodeID,
 		ServerKey: a.cfg.ServerKey,
 		Items:     items,
-		CreatedAt: time.Now().UTC(),
+		CreatedAt: takenAt,
+		// Время запуска читается после счётчиков: перезапуск Xray посреди
+		// обхода тоже должен быть виден.
+		XrayStartedAt:      a.xrayStartedAt(ctx),
+		HysteriaAccounting: true,
 	}
 	return a.enqueue(a.cfg.NodeID, &event)
+}
+
+// xrayStartedAt — когда запущен Xray. nil — неизвестно, и центр не считает
+// показания полными.
+func (a *Agent) xrayStartedAt(ctx context.Context) *time.Time {
+	reporter, ok := a.xray.(uptimeReporter)
+	if !ok {
+		return nil
+	}
+	qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	uptime, err := reporter.Uptime(qctx)
+	if err != nil {
+		slog.Warn("vpn-node-agent query xray uptime failed", "err", err)
+		return nil
+	}
+	at := time.Now().UTC().Add(-uptime)
+	return &at
 }
 
 func (a *Agent) reconcileState(ctx context.Context) error {

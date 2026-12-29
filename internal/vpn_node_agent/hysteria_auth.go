@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 )
 
 // ============================================================================
@@ -58,10 +59,32 @@ func (a *Agent) AuthorizeHysteria(authPayload string) (string, bool) {
 			if id == "" {
 				id = uuid
 			}
+			a.noteHysteriaConnect(p.TelegramID)
 			return id, true
 		}
 	}
 	return "", false
+}
+
+// noteHysteriaConnect отмечает подключение пользователя. Вызывается под a.mu.
+// Первое подключение сохраняется сразу: по нему центр понимает, что помощь с
+// настройкой уже не нужна, и перезапуск агента не должен его потерять.
+// Остальные попадают на диск вместе со счётчиками трафика, раз в минуту.
+func (a *Agent) noteHysteriaConnect(telegramID int64) {
+	if telegramID == 0 {
+		return
+	}
+	if a.state.HysteriaConnects == nil {
+		a.state.HysteriaConnects = map[int64]time.Time{}
+	}
+	_, known := a.state.HysteriaConnects[telegramID]
+	a.state.HysteriaConnects[telegramID] = time.Now().UTC()
+	if known {
+		return
+	}
+	if err := a.repo.Save(a.state); err != nil {
+		slog.Warn("vpn-node-agent save hysteria connection failed", "err", err)
+	}
 }
 
 // HysteriaAuthHandler — HTTP-обработчик для auth.type=http в конфиге Hysteria.

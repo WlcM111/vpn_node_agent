@@ -48,8 +48,14 @@ type AgentState struct {
 	// Traffic — счётчики трафика по email пользователя. Поле опциональное:
 	// версия состояния не меняется, старые state.json читаются как есть
 	// (карта просто инициализируется пустой).
-	Traffic   map[string]TrafficCounter `json:"traffic,omitempty"`
-	UpdatedAt time.Time                 `json:"updated_at"`
+	Traffic map[string]TrafficCounter `json:"traffic,omitempty"`
+	// HysteriaConnects — когда пользователь последний раз подключался к
+	// отдельному серверу Hysteria2 (вне Xray). Счётчиков по пользователям у
+	// него нет, а центру нужно отличать «не подключался» от «данных нет».
+	// Ключ — telegram_id: один UUID бывает у нескольких профилей. Адрес
+	// клиента не хранится. Поле опциональное, версия состояния не меняется.
+	HysteriaConnects map[int64]time.Time `json:"hysteria_connects,omitempty"`
+	UpdatedAt        time.Time           `json:"updated_at"`
 }
 
 func profileKey(inboundTag, email string) string {
