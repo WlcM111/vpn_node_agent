@@ -46,10 +46,14 @@ type PendingQueue struct {
 	items    []pendingEvent
 	nextID   int64
 	producer pendingPublisher
+	// wake будит публикатор, когда в очереди появилось событие. Центр ждёт
+	// подтверждения ключа, чтобы ответить приложению: раньше подтверждение
+	// лежало в очереди до трёх секунд.
+	wake chan struct{}
 }
 
 func NewPendingQueue(path string, producer *commonkafka.Producer) (*PendingQueue, error) {
-	q := &PendingQueue{path: path}
+	q := &PendingQueue{path: path, wake: make(chan struct{}, 1)}
 	// nil-указатель не кладём в интерфейс: иначе проверка q.producer == nil
 	// в RunPublisher не сработает.
 	if producer != nil {
@@ -73,7 +77,14 @@ func (q *PendingQueue) load() error {
 		return nil
 	}
 	if err := json.Unmarshal(data, &q.items); err != nil {
-		return fmt.Errorf("decode pending events: %w", err)
+		// Без очереди узел работает, а с испорченным файлом агент не запустился
+		// бы вовсе. Потерянные подтверждения центр запросит сам: сверка повторит
+		// команды, на которые нет ответа.
+		q.items = nil
+		if err := setAside(q.path, err); err != nil {
+			return fmt.Errorf("decode pending events: %w", err)
+		}
+		return nil
 	}
 	for _, it := range q.items {
 		if it.ID > q.nextID {
@@ -124,6 +135,10 @@ func (q *PendingQueue) Enqueue(topic, key string, payload any) error {
 		NextAt:    time.Now().UTC(),
 		CreatedAt: time.Now().UTC(),
 	})
+	select {
+	case q.wake <- struct{}{}:
+	default: // публикатор уже разбужен
+	}
 	return q.saveLocked()
 }
 
@@ -136,6 +151,7 @@ func (q *PendingQueue) RunPublisher(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-q.wake:
 		case <-time.After(idle):
 		}
 		if !q.publishOnce(ctx) {

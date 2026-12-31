@@ -148,27 +148,25 @@ func (a *Agent) Stop() error {
 	return nil
 }
 
-// markCommandSeen возвращает true, если команда видна впервые (нужно обработать).
-// Если команда уже была обработана (есть в seen, TTL не истёк) — возвращает false.
-func (a *Agent) markCommandSeen(commandID string) (bool, error) {
+// markCommandSeen запоминает выполненную команду. На диск отметка попадает со
+// следующим сохранением состояния (не позже отчёта о трафике, раз в минуту):
+// отдельная запись удваивала бы работу на каждой команде — файл состояния
+// переписывается целиком. Потерянная отметка безопасна: повтор команды ничего не
+// изменит.
+func (a *Agent) markCommandSeen(commandID string) {
 	if commandID == "" {
-		return true, nil
+		return
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.state.SeenCommands == nil {
 		a.state.SeenCommands = map[string]time.Time{}
 	}
-	if _, ok := a.state.SeenCommands[commandID]; ok {
-		return false, nil
-	}
 	a.state.SeenCommands[commandID] = time.Now().UTC()
-	return true, a.repo.Save(a.state)
 }
 
 // isCommandSeen возвращает true, если commandID уже зарегистрирован как успешно
-// обработанный. В отличие от markCommandSeen, эта функция НЕ модифицирует state —
-// просто читает. Используется консьюмером, чтобы дешёво отсеять дубликаты до
+// обработанный. Используется консьюмером, чтобы дёшево отсеять дубликаты до
 // фактической обработки, не блокируя retry при временных сбоях.
 func (a *Agent) isCommandSeen(commandID string) bool {
 	if commandID == "" {

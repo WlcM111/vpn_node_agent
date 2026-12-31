@@ -76,8 +76,15 @@ func TestPendingQueueKeepsEventsEnqueuedDuringPublish(t *testing.T) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go q.RunPublisher(ctx)
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		q.RunPublisher(ctx)
+	}()
+	defer func() { // очередь пишет в каталог теста, пока публикатор не остановился
+		cancel()
+		<-stopped
+	}()
 
 	select {
 	case <-accepted: // публикация первого события идёт

@@ -19,6 +19,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 var ErrXrayUnavailable = errors.New("xray unavailable")
@@ -112,58 +113,98 @@ func NewAPIXrayController(ctx context.Context, addr string) (*APIXrayController,
 }
 
 func (c *APIXrayController) EnsureVLESSUser(ctx context.Context, inboundTag, email, vlessUUID, flow string, level uint32) error {
+	if strings.TrimSpace(vlessUUID) == "" {
+		return fmt.Errorf("empty vless uuid")
+	}
+	return c.ensureUser(ctx, inboundTag, email, level, &vless.Account{Id: vlessUUID, Flow: flow})
+}
+
+// EnsureHysteriaUser — то же, что EnsureVLESSUser, для Hysteria2-инбаунда
+// Xray: учётка с паролем auth (VLESS-UUID пользователя).
+func (c *APIXrayController) EnsureHysteriaUser(ctx context.Context, inboundTag, email, auth string, level uint32) error {
+	if strings.TrimSpace(auth) == "" {
+		return fmt.Errorf("empty hysteria auth")
+	}
+	return c.ensureUser(ctx, inboundTag, email, level, &hysteriaaccount.Account{Auth: auth})
+}
+
+// ensureUser приводит учётку в инбаунде к нужному виду. Если она уже такая, Xray
+// не трогаем.
+//
+// Тот же ключ выдаётся повторно постоянно: при продлении подписки, сверке,
+// перезапуске агента. Раньше учётка каждый раз удалялась и добавлялась заново, а
+// Xray (с версии 26.12) вместе с учёткой обрывает все соединения человека.
+// Приложение на Hysteria2 после этого остаётся в прежней сессии, которую узел
+// больше не обслуживает: VPN «включён», а интернета нет, пока человек не
+// переподключится сам.
+func (c *APIXrayController) ensureUser(ctx context.Context, inboundTag, email string, level uint32, account proto.Message) error {
 	if strings.TrimSpace(inboundTag) == "" {
 		return fmt.Errorf("empty inbound tag")
 	}
 	if strings.TrimSpace(email) == "" {
 		return fmt.Errorf("empty email")
 	}
-	if strings.TrimSpace(vlessUUID) == "" {
-		return fmt.Errorf("empty vless uuid")
+
+	current, err := c.inboundUser(ctx, inboundTag, email)
+	switch {
+	case err != nil && (errors.Is(err, ErrXrayUnavailable) || isMissingInboundError(err)):
+		return err
+	case err != nil:
+		// Xray не умеет показывать учётки: остаётся прежний способ.
+		slog.Warn("vpn-node-agent cannot read xray user, replacing it", "inbound", inboundTag, "email", email, "err", err)
+	case current != nil && current.GetLevel() == level && sameAccount(current.GetAccount(), account):
+		return nil
+	}
+	if current != nil || err != nil {
+		if err := c.RemoveVLESSUser(ctx, inboundTag, email); err != nil && !isIgnorableRemoveError(err) {
+			return fmt.Errorf("remove before add: %w", err)
+		}
 	}
 
-	if err := c.RemoveVLESSUser(ctx, inboundTag, email); err != nil && !isIgnorableRemoveError(err) {
-		return fmt.Errorf("remove before add: %w", err)
-	}
-
-	account := &vless.Account{Id: vlessUUID, Flow: flow}
-	user := &protocol.User{Level: level, Email: email, Account: serial.ToTypedMessage(account)}
-	op := &proxyman.AddUserOperation{User: user}
-
-	_, err := c.client.AlterInbound(ctx, &proxyman.AlterInboundRequest{Tag: inboundTag, Operation: serial.ToTypedMessage(op)})
-	if err != nil {
+	op := &proxyman.AddUserOperation{User: &protocol.User{Level: level, Email: email, Account: serial.ToTypedMessage(account)}}
+	if _, err := c.client.AlterInbound(ctx, &proxyman.AlterInboundRequest{Tag: inboundTag, Operation: serial.ToTypedMessage(op)}); err != nil {
 		return wrapXrayErr(fmt.Errorf("xray add user inbound=%s email=%s: %w", inboundTag, email, err))
 	}
 	return nil
 }
 
-// EnsureHysteriaUser — то же, что EnsureVLESSUser, для Hysteria2-инбаунда
-// Xray: учётка с паролем auth (VLESS-UUID пользователя). Remove перед Add
-// делает операцию идемпотентной и обновляет пароль, если он сменился.
-func (c *APIXrayController) EnsureHysteriaUser(ctx context.Context, inboundTag, email, auth string, level uint32) error {
-	if strings.TrimSpace(inboundTag) == "" {
-		return fmt.Errorf("empty inbound tag")
+// sameAccount — ключ учётки в Xray тот же, что нужен. Сравнивается только то, что
+// задаёт агент: остальные поля Xray заполняет сам, и в новых версиях их больше.
+func sameAccount(have *serial.TypedMessage, want proto.Message) bool {
+	if have == nil {
+		return false
 	}
-	if strings.TrimSpace(email) == "" {
-		return fmt.Errorf("empty email")
-	}
-	if strings.TrimSpace(auth) == "" {
-		return fmt.Errorf("empty hysteria auth")
-	}
-
-	if err := c.RemoveVLESSUser(ctx, inboundTag, email); err != nil && !isIgnorableRemoveError(err) {
-		return fmt.Errorf("remove before add: %w", err)
-	}
-
-	account := &hysteriaaccount.Account{Auth: auth}
-	user := &protocol.User{Level: level, Email: email, Account: serial.ToTypedMessage(account)}
-	op := &proxyman.AddUserOperation{User: user}
-
-	_, err := c.client.AlterInbound(ctx, &proxyman.AlterInboundRequest{Tag: inboundTag, Operation: serial.ToTypedMessage(op)})
+	account, err := have.GetInstance()
 	if err != nil {
-		return wrapXrayErr(fmt.Errorf("xray add hysteria user inbound=%s email=%s: %w", inboundTag, email, err))
+		return false
 	}
-	return nil
+	switch want := want.(type) {
+	case *vless.Account:
+		have, ok := account.(*vless.Account)
+		return ok && strings.EqualFold(have.GetId(), want.GetId()) && have.GetFlow() == want.GetFlow()
+	case *hysteriaaccount.Account:
+		have, ok := account.(*hysteriaaccount.Account)
+		return ok && have.GetAuth() == want.GetAuth()
+	}
+	return false
+}
+
+// inboundUser возвращает учётку инбаунда; nil — такой нет. Об отсутствующей
+// учётке Xray отвечает одной пустой записью, а не пустым списком.
+func (c *APIXrayController) inboundUser(ctx context.Context, inboundTag, email string) (*protocol.User, error) {
+	if c.client == nil {
+		return nil, fmt.Errorf("handler client not initialized")
+	}
+	resp, err := c.client.GetInboundUsers(ctx, &proxyman.GetInboundUserRequest{Tag: inboundTag, Email: email})
+	if err != nil {
+		return nil, wrapXrayErr(fmt.Errorf("xray get user inbound=%s email=%s: %w", inboundTag, email, err))
+	}
+	for _, u := range resp.GetUsers() {
+		if strings.EqualFold(u.GetEmail(), email) {
+			return u, nil
+		}
+	}
+	return nil, nil
 }
 
 func (c *APIXrayController) RemoveVLESSUser(ctx context.Context, inboundTag, email string) error {
@@ -270,19 +311,8 @@ func (c *APIXrayController) InboundUsersCount(ctx context.Context, inboundTag st
 }
 
 func (c *APIXrayController) InboundHasUser(ctx context.Context, inboundTag, email string) (bool, error) {
-	if c.client == nil {
-		return false, fmt.Errorf("handler client not initialized")
-	}
-	resp, err := c.client.GetInboundUsers(ctx, &proxyman.GetInboundUserRequest{Tag: inboundTag, Email: email})
-	if err != nil {
-		return false, wrapXrayErr(fmt.Errorf("xray inbound has user tag=%s email=%s: %w", inboundTag, email, err))
-	}
-	for _, u := range resp.GetUsers() {
-		if u != nil && (u.GetEmail() == email || u.GetEmail() == "") {
-			return true, nil
-		}
-	}
-	return false, nil
+	u, err := c.inboundUser(ctx, inboundTag, email)
+	return u != nil, err
 }
 
 func (c *APIXrayController) Close() error {

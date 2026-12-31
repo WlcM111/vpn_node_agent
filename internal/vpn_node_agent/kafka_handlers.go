@@ -60,12 +60,7 @@ func (a *Agent) consumeCommands(ctx context.Context) error {
 					return err
 				}
 				// Помечаем как обработанную ТОЛЬКО после успеха.
-				// Ошибка записи в state.json не критична — следующий
-				// retry просто выполнит handleSyncUser ещё раз (он идемпотентен).
-				if _, err := a.markCommandSeen(cmd.CommandID); err != nil {
-					slog.Warn("vpn-node-agent mark command seen failed",
-						"command_id", cmd.CommandID, "err", err)
-				}
+				a.markCommandSeen(cmd.CommandID)
 				return nil
 
 			case string(kafkacontracts.VPNCommandNodeRevokeUser):
@@ -80,20 +75,14 @@ func (a *Agent) consumeCommands(ctx context.Context) error {
 				if err := a.handleRevokeUser(opCtx, &cmd); err != nil {
 					return err
 				}
-				if _, err := a.markCommandSeen(cmd.CommandID); err != nil {
-					slog.Warn("vpn-node-agent mark command seen failed",
-						"command_id", cmd.CommandID, "err", err)
-				}
+				a.markCommandSeen(cmd.CommandID)
 				return nil
 
 			case string(kafkacontracts.VPNCommandNodePing):
 				if err := a.publishHeartbeat(opCtx); err != nil {
 					return err
 				}
-				if _, err := a.markCommandSeen(envelope.CommandID); err != nil {
-					slog.Warn("vpn-node-agent mark command seen failed",
-						"command_id", envelope.CommandID, "err", err)
-				}
+				a.markCommandSeen(envelope.CommandID)
 				return nil
 
 			default:

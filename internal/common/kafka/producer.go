@@ -32,6 +32,12 @@ func newWriter(addr net.Addr) *kafkago.Writer {
 		RequiredAcks:           kafkago.RequireAll,
 		BatchTimeout:           50 * time.Millisecond,
 		AllowAutoTopicCreation: false,
+		// Отчёт о трафике — одно сообщение на все ключи узла, около 200 байт на
+		// ключ. Без сжатия он упёрся бы в предел Kafka (1 МБ) примерно на пяти
+		// тысячах ключей, и отчёты перестали бы доходить. Сжатый отчёт меньше
+		// раз в десять, а BatchBytes — предел самой библиотеки, до сжатия.
+		Compression: kafkago.Gzip,
+		BatchBytes:  8 << 20,
 		// Общий транспорт процесса (TLS, если настроен): свой транспорт на
 		// каждый writer оставлял бы пул соединений после пересоздания.
 		Transport: TransportFromEnv(),

@@ -2,7 +2,9 @@ package vpn_node_agent
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
@@ -18,11 +20,8 @@ func NewStateRepository(path string) *StateRepository {
 	return &StateRepository{path: path}
 }
 
-func (r *StateRepository) Load(nodeID string) (*AgentState, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	state := &AgentState{
+func newState(nodeID string) *AgentState {
+	return &AgentState{
 		Version:      currentStateVersion,
 		NodeID:       nodeID,
 		Profiles:     map[string]AppliedProfile{},
@@ -30,6 +29,23 @@ func (r *StateRepository) Load(nodeID string) (*AgentState, error) {
 		Traffic:      map[string]TrafficCounter{},
 		UpdatedAt:    time.Now().UTC(),
 	}
+}
+
+// setAside сохраняет нечитаемый файл рядом под другим именем и сообщает о нём.
+func setAside(path string, cause error) error {
+	kept := path + ".damaged-" + time.Now().UTC().Format("20060102150405")
+	if err := os.Rename(path, kept); err != nil {
+		return errors.Join(cause, err)
+	}
+	slog.Error("vpn-node-agent file is damaged, starting without it", "path", path, "kept", kept, "err", cause)
+	return nil
+}
+
+func (r *StateRepository) Load(nodeID string) (*AgentState, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	state := newState(nodeID)
 	data, err := os.ReadFile(r.path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -41,7 +57,14 @@ func (r *StateRepository) Load(nodeID string) (*AgentState, error) {
 		return state, nil
 	}
 	if err := json.Unmarshal(data, state); err != nil {
-		return nil, fmt.Errorf("decode state: %w", err)
+		// Учётки в Xray живут независимо от этого файла, поэтому люди остаются на
+		// связи. Начинаем с чистого состояния: центр увидит, что узел не держит
+		// ключей, и пришлёт их заново. Отказ запускаться оставил бы узел без новых
+		// ключей и без отзыва старых, пока файл не поправят руками.
+		if err := setAside(r.path, err); err != nil {
+			return nil, fmt.Errorf("decode state: %w", err)
+		}
+		return newState(nodeID), nil
 	}
 	if state.Version == 0 {
 		state.Version = 1

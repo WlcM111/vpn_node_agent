@@ -35,7 +35,9 @@ func LoadConfigFromEnv() (Config, error) {
 		WatchdogInterval:         parseDurationEnv("NODE_AGENT_WATCHDOG_INTERVAL", 10*time.Second),
 		DisabledProfileRetention: parseDurationEnv("NODE_AGENT_DISABLED_PROFILE_RETENTION", 24*time.Hour),
 		ApplyTimeout:             parseDurationEnv("NODE_AGENT_APPLY_TIMEOUT", 10*time.Second),
-		AgentVersion:             "vpn-node-agent/1.1.0",
+		// С 1.2.0 повторно присланный ключ не обрывает соединения человека: по
+		// номеру версии центр решает, можно ли повторять ключи узлу.
+		AgentVersion: "vpn-node-agent/1.2.0",
 	}
 	if cfg.ApplyMode == "" {
 		cfg.ApplyMode = "api"
